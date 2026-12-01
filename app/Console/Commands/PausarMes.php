@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Models\AuditLog;
+use App\Models\Club;
 use App\Models\Due;
 use App\Models\Member;
 use App\Services\CuotaLedger;
@@ -17,6 +18,9 @@ use Illuminate\Support\Facades\DB;
  *
  *  1. Las cuotas ya generadas de ese período pasan a `waived` (condonadas).
  *     Solo las que están `pending` y sin pago: una cobrada no se toca.
+ *     Si el mes todavía no llegó, las deja creadas condonadas de antemano:
+ *     `cuotas:generar` usa firstOrCreate, así que el 1° las encuentra, no
+ *     crea nada y —esto es lo que importa— no manda el aviso de cuota nueva.
  *  2. El débito automático de Mollie se corre un mes: se cancela la
  *     suscripción y se recrea con el primer cobro el 1° del mes siguiente,
  *     reusando el mandato. Si no, Mollie cobra igual aunque no haya cuota.
@@ -65,6 +69,13 @@ class PausarMes extends Command
     /** Condona las cuotas pendientes del período. */
     protected function cuotas(Carbon $periodo, bool $go): void
     {
+        // Mes que todavía no llegó: dejarlas creadas condonadas es lo que evita
+        // que el 1° a las 06:00 se generen y les llegue el push de cuota nueva.
+        if ($periodo->greaterThan(now()->startOfMonth())) {
+            $this->preCondonar($periodo, $go);
+            $this->newLine();
+        }
+
         $dues = Due::withoutGlobalScopes()
             ->with(['member.user'])
             ->whereDate('period', $periodo)
@@ -129,6 +140,66 @@ class PausarMes extends Command
         }
 
         $this->line('  TOTAL condonado: '.number_format($total / 100, 2).' lei');
+    }
+
+    /**
+     * Deja creadas, ya condonadas, las cuotas de un mes que todavía no se
+     * generó. La lista de a quién le tocaba sale de Club::membersConCuota(),
+     * la misma que usa cuotas:generar.
+     */
+    protected function preCondonar(Carbon $periodo, bool $go): void
+    {
+        $this->info("MES FUTURO {$periodo->format('Y-m')}: se deja condonado de antemano");
+
+        $nuevas = 0;
+
+        Club::query()->where('monthly_fee_cents', '>', 0)->each(function (Club $club) use ($periodo, $go, &$nuevas) {
+            foreach ($club->membersConCuota()->load('user') as $member) {
+                $yaTiene = Due::withoutGlobalScopes()
+                    ->where('club_id', $club->id)
+                    ->where('member_id', $member->id)
+                    ->whereDate('period', $periodo)
+                    ->exists();
+
+                if ($yaTiene) {
+                    continue;
+                }
+
+                $amount = (int) $member->monthlyFeeCents();
+                $nuevas++;
+                $this->line(sprintf('  %-34s %s lei → waived', $member->user?->name ?? '—', number_format($amount / 100, 2)));
+
+                if (! $go) {
+                    continue;
+                }
+
+                $due = Due::withoutGlobalScopes()->create([
+                    'club_id' => $club->id,
+                    'member_id' => $member->id,
+                    'period' => $periodo,
+                    'amount_cents' => $amount,
+                    'status' => 'waived',
+                    'due_date' => $periodo->copy()->day(10)->toDateString(),
+                ]);
+
+                AuditLog::withoutGlobalScopes()->create([
+                    'club_id' => $club->id,
+                    'actor_member_id' => $this->managerId($due),
+                    'action' => 'due.status.set',
+                    'subject_type' => $due->getMorphClass(),
+                    'subject_id' => $due->getKey(),
+                    'meta' => [
+                        'from' => null,
+                        'to' => 'waived',
+                        'amount_cents' => $amount,
+                        'nota' => "mes sin actividad: en {$periodo->format('Y-m')} no se juega",
+                        'via' => 'consola',
+                    ],
+                ]);
+            }
+        });
+
+        $this->line("  cuotas dejadas condonadas: {$nuevas}");
     }
 
     /** Corre el primer cobro del débito automático al mes siguiente. */

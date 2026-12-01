@@ -65,6 +65,25 @@ class Club extends Model
     }
 
     /**
+     * A quién le toca cuota de un mes: los activos, menos los suscriptos al
+     * débito automático (su cuota la genera la invoice del gateway, con
+     * descuento) y los becados o de monto cero.
+     *
+     * Vive acá y no dentro de cuotas:generar porque app:pausar-mes necesita
+     * exactamente la misma lista para dejar un mes futuro condonado de
+     * antemano. Duplicada, un mes pausado dejaría afuera justo a quien paga.
+     *
+     * @return \Illuminate\Support\Collection<int, Member>
+     */
+    public function membersConCuota(): \Illuminate\Support\Collection
+    {
+        return $this->activeMembers()->get()
+            ->reject(fn (Member $m) => $m->subscription_status === 'active')
+            ->filter(fn (Member $m) => ($m->monthlyFeeCents() ?? 0) > 0)
+            ->values();
+    }
+
+    /**
      * Cuerpo técnico (entrenadores) activo y con el alta hecha (nombre). Va
      * aparte de activeMembers() a propósito: el técnico no juega, no paga cuota
      * ni entra en convocatorias, así que toda la maquinaria de jugadores lo

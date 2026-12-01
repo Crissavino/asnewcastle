@@ -81,3 +81,37 @@ it('deja en paz las cuotas ya pagadas o condonadas del mes', function () {
 
     expect($pagada->fresh()->status)->toBe('paid');
 });
+
+it('deja un mes futuro condonado de antemano y cuotas:generar no avisa', function () {
+    $manager = Member::factory()->manager()->create();
+    $jugador = Member::factory()->for($manager->club)->create();
+
+    $futuro = now()->copy()->addMonthNoOverflow()->startOfMonth();
+
+    $this->artisan('app:pausar-mes', ['periodo' => $futuro->format('Y-m'), 'modo' => 'go', '--solo' => 'cuotas'])
+        ->assertSuccessful();
+
+    $due = Due::withoutGlobalScopes()
+        ->where('member_id', $jugador->id)
+        ->whereDate('period', $futuro)
+        ->first();
+
+    expect($due)->not->toBeNull()
+        ->and($due->status)->toBe('waived');
+
+    // El generador del 1° la encuentra y no crea nada nuevo.
+    $this->artisan('cuotas:generar', ['--period' => $futuro->toDateString()])->assertSuccessful();
+
+    expect(Due::withoutGlobalScopes()->where('member_id', $jugador->id)->whereDate('period', $futuro)->count())->toBe(1)
+        ->and($due->fresh()->status)->toBe('waived');
+});
+
+it('no inventa cuotas de un mes pasado que nunca se generó', function () {
+    $manager = Member::factory()->manager()->create();
+    $jugador = Member::factory()->for($manager->club)->create();
+
+    $this->artisan('app:pausar-mes', ['periodo' => '2026-01', 'modo' => 'go', '--solo' => 'cuotas'])
+        ->assertSuccessful();
+
+    expect(Due::withoutGlobalScopes()->whereDate('period', '2026-01-01')->count())->toBe(0);
+});
