@@ -24,6 +24,9 @@ use Illuminate\Support\Facades\DB;
  *  2. El débito automático de Mollie se corre un mes: se cancela la
  *     suscripción y se recrea con el primer cobro el 1° del mes siguiente,
  *     reusando el mandato. Si no, Mollie cobra igual aunque no haya cuota.
+ *     A quién alcanza eso lo dice MOLLIE, no nuestro `subscription_status`
+ *     (ver debito()), y al que ya se fue del club se le cancela en vez de
+ *     reprogramarle un cobro que no corresponde.
  *
  *   php artisan app:pausar-mes 2026-12        (dry: no cambia nada)
  *   php artisan app:pausar-mes 2026-12 go     (aplica)
@@ -202,47 +205,111 @@ class PausarMes extends Command
         $this->line("  cuotas dejadas condonadas: {$nuevas}");
     }
 
-    /** Corre el primer cobro del débito automático al mes siguiente. */
+    /**
+     * Corre el primer cobro del débito automático al mes siguiente.
+     *
+     * Se recorre a TODO el que tenga una suscripción guardada, sea cual sea su
+     * `subscription_status`, y se le pregunta a Mollie si esa suscripción sigue
+     * cobrando. Filtrar por `subscription_status = 'active'` dejaba afuera a los
+     * `past_due` —gente a la que le falló un cobro suelto— cuya suscripción en
+     * Mollie seguía viva y cobrando el 1°. Pasó de verdad: la pausa de enero no
+     * tocó a tres jugadores, uno de ellos ya fuera del club.
+     *
+     * Con lo que contesta Mollie se decide:
+     *   - no cobra más (cancelada, suspendida, inexistente) → no se toca;
+     *   - el jugador se fue del club → se cancela, no hay por qué cobrarle;
+     *   - el próximo cobro ya cae en $siguiente o después → ya está bien;
+     *   - cobra antes de $siguiente → se reprograma.
+     */
     protected function debito(MollieGateway $mollie, Carbon $siguiente, bool $go): void
     {
         $this->newLine();
 
         $members = Member::withoutGlobalScopes()
             ->with(['user', 'club'])
-            ->where('subscription_status', 'active')
             ->whereNotNull('mollie_subscription_id')
             ->orderBy('id')
             ->get();
 
-        $this->info("DÉBITO AUTOMÁTICO activo: {$members->count()}");
+        $this->info("SUSCRIPCIONES guardadas: {$members->count()} (se le pregunta a Mollie por cada una)");
 
         if ($members->isEmpty()) {
-            $this->line('  (nadie con débito activo)');
+            $this->line('  (nadie con débito)');
 
             return;
         }
 
         foreach ($members as $member) {
+            $nombre = $member->user?->name ?? '—';
+
+            try {
+                $info = $mollie->subscriptionInfo($member);
+            } catch (\Throwable $e) {
+                $this->error("  #{$member->id} {$nombre}: NO SE PUDO CONSULTAR ({$e->getMessage()}). Queda sin tocar.");
+
+                continue;
+            }
+
+            if (! MollieGateway::estadoCobra($info['status'] ?? null)) {
+                $this->line(sprintf('  #%d %-34s %s → ya no cobra, se deja', $member->id, $nombre, $info['status'] ?? 'no existe'));
+
+                continue;
+            }
+
+            // El que se fue del club no tiene por qué seguir pagando la cuota.
+            if ($member->left_at !== null) {
+                $this->warn(sprintf('  #%d %-34s SE FUE del club (%s) → se CANCELA', $member->id, $nombre, $member->left_at->toDateString()));
+
+                if ($go) {
+                    $this->aplicar(fn () => $this->cancelar($mollie, $member), 'cancelada');
+                }
+
+                continue;
+            }
+
+            $proximo = $info['next'] ?? null;
+
+            if ($proximo !== null && ! Carbon::parse($proximo)->lessThan($siguiente)) {
+                $this->line(sprintf('  #%d %-34s ya cobra el %s → se deja', $member->id, $nombre, $proximo));
+
+                continue;
+            }
+
             $this->line(sprintf(
-                '  #%d %-34s sub=%s · %s lei → primer cobro %s',
+                '  #%d %-34s cobra el %s · %s lei → se corre a %s',
                 $member->id,
-                $member->user?->name ?? '—',
-                $member->mollie_subscription_id,
+                $nombre,
+                $proximo ?? 'sin fecha',
                 number_format(((int) $member->subscribedFeeCents()) / 100, 2),
                 $siguiente->toDateString(),
             ));
 
-            if (! $go) {
-                continue;
+            if ($go) {
+                $this->aplicar(
+                    fn () => $mollie->resubscribe($member->fresh(['user', 'club']), route('webhooks.mollie'), $siguiente->toDateString()),
+                    'reprogramada',
+                    $member,
+                );
             }
+        }
+    }
 
-            try {
-                $mollie->resubscribe($member->fresh(['user', 'club']), route('webhooks.mollie'), $siguiente->toDateString());
-                $member->refresh();
-                $this->info("    ok · sub nueva={$member->mollie_subscription_id}");
-            } catch (\Throwable $e) {
-                $this->error("    FALLÓ: {$e->getMessage()}");
-            }
+    /** Cancela el débito de alguien que ya no está en el club. */
+    protected function cancelar(MollieGateway $mollie, Member $member): void
+    {
+        $mollie->cancelSubscription($member);
+        $member->update(['subscription_status' => 'canceled']);
+    }
+
+    /** Corre el cambio en Mollie sin que una falla suelta corte el recorrido. */
+    protected function aplicar(callable $accion, string $que, ?Member $member = null): void
+    {
+        try {
+            $accion();
+            $member?->refresh();
+            $this->info("    ok · {$que}".($member ? " · sub nueva={$member->mollie_subscription_id}" : ''));
+        } catch (\Throwable $e) {
+            $this->error("    FALLÓ: {$e->getMessage()}");
         }
     }
 

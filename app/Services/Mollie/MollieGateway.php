@@ -185,6 +185,50 @@ class MollieGateway
         $this->cancelSubscriptionById($member->mollie_customer_id, $member->mollie_subscription_id);
     }
 
+    /**
+     * Lo que Mollie dice HOY de la suscripción guardada: estado y fecha del
+     * próximo cobro. Devuelve null si el jugador no tiene suscripción o si ya
+     * no existe en Mollie (404).
+     *
+     * No se puede confiar en `members.subscription_status` para saber si a
+     * alguien le van a cobrar: una suscripción que quedó `past_due` en nuestra
+     * base por un cobro fallido puede seguir perfectamente viva en Mollie y
+     * cobrar el 1°. La verdad de si entra plata la tiene Mollie, no nosotros.
+     *
+     * Un error que no sea de la API (red caída) se propaga a propósito: quien
+     * decide cancelar o reprogramar necesita enterarse de que no sabe, en vez
+     * de recibir un null que parece "no tiene nada".
+     *
+     * @return array{status: string, next: ?string}|null
+     */
+    public function subscriptionInfo(Member $member): ?array
+    {
+        if (! $member->mollie_customer_id || ! $member->mollie_subscription_id) {
+            return null;
+        }
+
+        try {
+            $subscription = $this->mollie->subscriptions->getForId(
+                $member->mollie_customer_id,
+                $member->mollie_subscription_id,
+                $this->testmode(),
+            );
+        } catch (ApiException) {
+            return null;
+        }
+
+        return [
+            'status' => (string) $subscription->status,
+            'next' => $subscription->nextPaymentDate ?? null,
+        ];
+    }
+
+    /** ¿Ese estado de Mollie significa que todavía puede cobrar? */
+    public static function estadoCobra(?string $status): bool
+    {
+        return in_array($status, ['active', 'pending'], true);
+    }
+
     /** Cancela una suscripción por ids (para el job en segundo plano). */
     public function cancelSubscriptionById(string $customerId, string $subscriptionId): void
     {
